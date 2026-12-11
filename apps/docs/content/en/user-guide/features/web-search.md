@@ -68,6 +68,10 @@ Each provider dispatch is also bounded by a wall-clock timeout (`web.extract_tim
 
 If you specifically need the live DOM rather than extracted markdown — for example, a JS-heavy page where extraction returns little content — use `browser_exec` instead: open the page with `new_tab(url)` + `wait_for_load()`, then read it with `page_info()` or a `js()` DOM extraction. It works on the live, rendered page.
 
+### Prefer `web_extract` over the browser for simple fetches
+
+When both tools are available, the model often picks `browser_exec` for a plain URL even though `web_extract` is cheaper and faster. Set `web.prefer_fetch_over_browser: true` (or `HERMES_PREFER_FETCH_OVER_BROWSER=1` for one run) to append a directive to the `browser_exec` description: use `web_extract` for non-interactive content retrieval, and reserve the browser for login, clicks, forms, and JS-rendered or scroll-dependent pages. The browser tool stays registered. The directive is a no-op when `web_extract` is not in the session.
+
 ---
 
 ## Result caching
