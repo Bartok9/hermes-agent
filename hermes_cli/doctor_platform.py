@@ -950,6 +950,65 @@ def _resolve_command_entry_point(project_root: Path, f: Finding) -> tuple[Path, 
     return entry, "hermes", False, pm_launcher
 
 
+def _hijack_remedy(resolved: Path, found: str, display: str, cmd_name: str) -> str:
+    shadowed_by_npm = any(part == "node_modules" for part in resolved.parts) or "npm" in str(resolved).lower()
+    if shadowed_by_npm:
+        return (
+            f"`{cmd_name}` is shadowed by an npm package. If you did not "
+            "mean to install it, remove it (e.g. `npm uninstall -g "
+            f"hermes` / `npm uninstall -g hermes-cli`), or move "
+            f"{display} earlier on your PATH."
+        )
+    return (
+        f"`{cmd_name}` resolves to {found} instead of the Hermes command. "
+        f"Put {display} earlier on your PATH, or remove the conflicting binary."
+    )
+
+
+def _resolved_hermes_is_ours(
+    found: str, resolved: Path, expected: list[Path], project_root: Path,
+) -> bool:
+    """True when PATH's command is the managed link, the project entry, or a launcher this install published."""
+    if resolved in expected or resolved.is_relative_to(project_root):
+        return True
+    # /usr/local/bin and the data-root bin are shell forwarders, not symlinks into the tree.
+    from hermes_cli._launchers import _owns_launcher
+
+    return _owns_launcher(Path(found), project_root)
+
+
+def _report_hermes_command_hijack(
+    venv_bin: Path | None, link: Path, display: str, cmd_name: str, manual_issues: list[str],
+) -> None:
+    """Warn when the command on PATH is not this install.
+
+    The link check only inspects a fixed directory. Another binary earlier
+    on PATH — often an unrelated npm package — is what the shell actually runs.
+    Package-managed installs (nix, docker, apt) are not checked here: their
+    command lives outside the project and is reported by the caller.
+    """
+    from hermes_cli.doctor import PROJECT_ROOT
+    from hermes_cli.doctor_tools import _safe_which
+
+    found = _safe_which(cmd_name)
+    if not found:
+        return
+    project_root = PROJECT_ROOT.resolve()
+    resolved = Path(found).resolve()
+    expected = [link.resolve()]
+    if venv_bin is not None:
+        expected.append(venv_bin.resolve())
+    if _resolved_hermes_is_ours(found, resolved, expected, project_root):
+        check_ok(f"PATH resolves `{cmd_name}` to the Hermes binary")
+        return
+    check_warn(
+        f"`{cmd_name}` on your PATH points to a different binary",
+        f"(which {cmd_name} → {found}; expected the Hermes "
+        f"command at {display}/{cmd_name} or the project entry)",
+    )
+    manual_issues.append(_hijack_remedy(resolved, found, display, cmd_name))
+
+
 def _repair_command_link(
     link: Path, link_dir: Path, display: str, cmd_name: str, venv_bin: Path,
     *, project_root: Path, pm_launcher: bool, verb: str, f: Finding,
@@ -997,49 +1056,55 @@ def _check_command_installation(should_fix: bool, f: Finding) -> None:
             check_warn(f"Hermes command not on PATH ({method}-managed)")
             f.manual_issues.append(_python_repair_hint())
         return
-    resolved = _resolve_command_entry_point(PROJECT_ROOT, f)
-    if resolved is None:
-        return
-    venv_bin, cmd_name, bundled, pm_launcher = resolved
-    if not venv_bin.is_file():
-        check_warn("Hermes entry point not found", f"({venv_bin})")
-        return f.manual_issues.append("Repair or reinstall the Hermes launcher through the installation owner")
-    check_ok(f"Hermes entry point exists ({venv_bin})")
     prefix = os.environ.get("PREFIX", "")
     termux = bool(prefix and (os.environ.get("TERMUX_VERSION") or "com.termux/files/usr" in prefix))
     link_dir, display = (Path(prefix) / "bin", "$PREFIX/bin") if termux else (Path.home() / ".local" / "bin", "~/.local/bin")
-    link, expected = link_dir / cmd_name, venv_bin.resolve()
-    verb: str | None = None
-    if link.is_symlink():
-        target = link.resolve()
-        if target == expected:
-            check_ok(f"{display}/{cmd_name} → correct target")
-        else:
-            check_warn(f"{display}/{cmd_name} points to wrong target", f"(→ {target}, expected → {expected})")
-            owned = (
-                _is_owned_bundle_link(link, expected)
-                if bundled
-                else target in {(PROJECT_ROOT / name / "bin" / "hermes").resolve() for name in ("venv", ".venv")}
-            )
-            if not owned:
-                f.manual_issues.append(f"Review {display}/{cmd_name} manually; its target is user-managed and was not changed")
-            elif not should_fix:
-                f.issues.append(f"Broken symlink at {display}/{cmd_name} — run '{cmd_name} doctor --fix'")
+    cmd_name = "hermes"
+    venv_bin: Path | None = None
+    try:
+        resolved = _resolve_command_entry_point(PROJECT_ROOT, f)
+        if resolved is None:
+            return
+        venv_bin, cmd_name, bundled, pm_launcher = resolved
+        if not venv_bin.is_file():
+            check_warn("Hermes entry point not found", f"({venv_bin})")
+            f.manual_issues.append("Repair or reinstall the Hermes launcher through the installation owner")
+            return
+        check_ok(f"Hermes entry point exists ({venv_bin})")
+        link, expected = link_dir / cmd_name, venv_bin.resolve()
+        verb: str | None = None
+        if link.is_symlink():
+            target = link.resolve()
+            if target == expected:
+                check_ok(f"{display}/{cmd_name} → correct target")
             else:
-                verb = "Fixed"
-    elif link.exists():
-        check_ok(f"{display}/{cmd_name} exists (non-symlink)")
-    else:
-        detail = f"({cmd_name} command may not work in a terminal)" if bundled else "(hermes command may not work outside the venv)"
-        check_fail(f"{display}/{cmd_name} not found", detail)
-        if not should_fix:
-            f.issues.append(f"Missing {display}/{cmd_name} symlink — run '{cmd_name} doctor --fix'")
+                check_warn(f"{display}/{cmd_name} points to wrong target", f"(→ {target}, expected → {expected})")
+                owned = (
+                    _is_owned_bundle_link(link, expected)
+                    if bundled
+                    else target in {(PROJECT_ROOT / name / "bin" / "hermes").resolve() for name in ("venv", ".venv")}
+                )
+                if not owned:
+                    f.manual_issues.append(f"Review {display}/{cmd_name} manually; its target is user-managed and was not changed")
+                elif not should_fix:
+                    f.issues.append(f"Broken symlink at {display}/{cmd_name} — run '{cmd_name} doctor --fix'")
+                else:
+                    verb = "Fixed"
+        elif link.exists():
+            check_ok(f"{display}/{cmd_name} exists (non-symlink)")
         else:
-            link_dir.mkdir(parents=True, exist_ok=True)
-            verb = "Created"
-    if verb is not None:
-        _repair_command_link(
-            link, link_dir, display, cmd_name, venv_bin,
-            project_root=PROJECT_ROOT, pm_launcher=pm_launcher, verb=verb, f=f,
-        )
-    _check_link_dir_on_path(link_dir, display, cmd_name, venv_bin, termux, f)
+            detail = f"({cmd_name} command may not work in a terminal)" if bundled else "(hermes command may not work outside the venv)"
+            check_fail(f"{display}/{cmd_name} not found", detail)
+            if not should_fix:
+                f.issues.append(f"Missing {display}/{cmd_name} symlink — run '{cmd_name} doctor --fix'")
+            else:
+                link_dir.mkdir(parents=True, exist_ok=True)
+                verb = "Created"
+        if verb is not None:
+            _repair_command_link(
+                link, link_dir, display, cmd_name, venv_bin,
+                project_root=PROJECT_ROOT, pm_launcher=pm_launcher, verb=verb, f=f,
+            )
+        _check_link_dir_on_path(link_dir, display, cmd_name, venv_bin, termux, f)
+    finally:
+        _report_hermes_command_hijack(venv_bin, link_dir / cmd_name, display, cmd_name, f.manual_issues)
