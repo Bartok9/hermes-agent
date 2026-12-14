@@ -105,6 +105,100 @@ class TestSteerBusyPathDispatch:
         cli._pending_input.put.assert_called_once_with("would-be-next-turn")
 
 
+class _FakeBuffer:
+    """Records reset() text so tests can assert ordering against dispatch."""
+
+    def __init__(self, text: str = ""):
+        self.text = text
+        self.reset_calls: list[str] = []
+        self.append_to_history_flags: list[bool] = []
+
+    def reset(self, append_to_history: bool = False):
+        self.reset_calls.append(self.text)
+        self.append_to_history_flags.append(append_to_history)
+        self.text = ""
+
+
+class TestInlineSteerBufferClear:
+    """Regression for #34569: submitted /steer must not linger in the input box."""
+
+    def test_buffer_cleared_before_dispatch(self):
+        from types import SimpleNamespace
+
+        from hermes_cli.cli_tui.inline_commands import enter_inline_command
+
+        cli = _make_cli()
+        cli._agent_running = True
+        cli.agent = MagicMock()
+        cli.agent.steer = MagicMock(return_value=True)
+        buf = _FakeBuffer("/steer focus on errors")
+        observed = {}
+
+        def _spy(cmd):
+            observed["text_at_dispatch"] = buf.text
+            observed["resets_at_dispatch"] = len(buf.reset_calls)
+            return True
+
+        event = SimpleNamespace(
+            app=SimpleNamespace(current_buffer=buf, invalidate=lambda: None, is_running=False)
+        )
+        with patch.object(cli, "process_command", side_effect=_spy):
+            handled = enter_inline_command(cli, event, "/steer focus on errors", False)
+
+        assert handled is True
+        assert observed["text_at_dispatch"] == ""
+        assert observed["resets_at_dispatch"] == 1
+        assert buf.reset_calls == ["/steer focus on errors"]
+        assert buf.append_to_history_flags == [True]
+        assert buf.text == ""
+
+    def test_buffer_cleared_even_if_dispatch_raises(self):
+        from types import SimpleNamespace
+
+        from hermes_cli.cli_tui.inline_commands import enter_inline_command
+
+        cli = _make_cli()
+        cli._agent_running = True
+        buf = _FakeBuffer("/steer do the thing")
+        event = SimpleNamespace(
+            app=SimpleNamespace(current_buffer=buf, invalidate=lambda: None, is_running=False)
+        )
+        with patch.object(cli, "process_command", side_effect=RuntimeError("boom")):
+            try:
+                enter_inline_command(cli, event, "/steer do the thing", False)
+            except RuntimeError:
+                pass
+        assert buf.reset_calls == ["/steer do the thing"]
+        assert buf.text == ""
+
+    def test_non_steer_still_resets_after_dispatch(self):
+        from types import SimpleNamespace
+
+        from hermes_cli.cli_tui.inline_commands import enter_inline_command
+
+        cli = _make_cli()
+        cli._agent_running = True
+        buf = _FakeBuffer("/stop")
+        observed = {}
+
+        def _spy(cmd):
+            observed["text_at_dispatch"] = buf.text
+            return True
+
+        event = SimpleNamespace(
+            app=SimpleNamespace(current_buffer=buf, invalidate=lambda: None, is_running=False)
+        )
+        with patch.object(cli, "_should_handle_stop_command_inline", return_value=True), patch.object(
+            cli, "process_command", side_effect=_spy
+        ):
+            handled = enter_inline_command(cli, event, "/stop", False)
+
+        assert handled is True
+        assert observed["text_at_dispatch"] == "/stop"
+        assert buf.reset_calls == ["/stop"]
+        assert buf.text == ""
+
+
 if __name__ == "__main__":  # pragma: no cover
     import pytest
 
