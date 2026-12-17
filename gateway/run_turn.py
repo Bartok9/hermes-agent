@@ -789,6 +789,20 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         enabled_toolsets, disabled_toolsets = self._resolve_turn_toolsets(user_config, source, platform_key)
         if policy:
             enabled_toolsets = policy_turn_toolsets(active_authority(self), policy, user_config, source.chat_id)
+        # Non-admin tool-tier whitelist (#20744). Admins and ungated scopes are unchanged.
+        # Failures leave the turn unrestricted. Iteration clamp is applied in TurnRunner.
+        try:
+            from gateway.user_tier import apply_user_tier_to_agent_kwargs, platform_config_for_runner
+
+            enabled_toolsets, _tier_iters, _tier_dec = apply_user_tier_to_agent_kwargs(
+                source=source,
+                enabled_toolsets=enabled_toolsets,
+                max_iterations=10**9,
+                user_config=user_config,
+                platform_config=platform_config_for_runner(self, source),
+            )
+        except Exception as _tier_exc:
+            logger.debug("user_tier resolve skipped: %s", _tier_exc)
         adapter = self._delivery_adapter_for(source)
         # Tool preview length (0 = no limit) and friendly tool labels (default on), per-platform.
         for _setter, _setting, _default, _cast in (
