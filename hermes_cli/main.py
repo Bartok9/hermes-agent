@@ -4,6 +4,7 @@
 Usage:
     hermes                     # Interactive chat (default)
     hermes chat / gateway / setup / status / cron / doctor / update / ...
+    hermes start / stop / restart  # Aliases for gateway start / stop / restart
     hermes --version           # Show version and update status
     hermes <cmd> --help        # Per-command help
 """
