@@ -144,6 +144,7 @@ That's the whole thing. No prompt, no skill, no model.
 | Exit 0, non-empty stdout | stdout is delivered verbatim |
 | Exit 0, empty stdout | Silent tick — no delivery |
 | Exit 0, stdout contains `{"wakeAgent": false}` on the last line | Silent tick (shared gate with LLM jobs) |
+| Exit 0, stdout begin-line is exactly `NO_WORK` or `NO_WORK: <reason>` | Silent tick (OpenClaw-compatible wake gate) |
 | Non-zero exit code | Error alert is delivered (so a broken watchdog doesn't fail silently) |
 | Script timeout | Error alert is delivered |
 
