@@ -304,4 +304,23 @@ def finalize_foreground_result(
     for key, value in optional_fields:
         if value is not None:
             result_dict[key] = value
+    if env_type == "local" and getattr(env, "is_local", False):
+        # DX (#71788): name provider credentials the local scrub just removed.
+        # Remote/unknown envs never set _last_run_env, so they cannot false-claim.
+        child_env = getattr(env, "_last_run_env", None)
+        if isinstance(child_env, dict) and child_env:
+            try:
+                from terminal_backends.env_passthrough import credential_scrub_note
+                parent_env = dict(os.environ)
+                backend_env = getattr(env, "env", None)
+                if isinstance(backend_env, dict):
+                    parent_env.update(backend_env)
+                note = credential_scrub_note(parent_env, child_env)
+            except Exception:
+                logger.debug("credential scrub note failed", exc_info=True)
+                note = ""
+            if note:
+                # Field only. ``output`` is the command's stdout; appending would
+                # break callers that parse it, and the model receives this JSON.
+                result_dict["credential_scrub_note"] = note
     return json.dumps(result_dict, ensure_ascii=False)
