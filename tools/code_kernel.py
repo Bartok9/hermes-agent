@@ -815,6 +815,24 @@ def _parent_process_handle(child_env: dict[str, str]):
     return handle, close, startupinfo
 
 
+def _attach_credential_scrub_note(result: dict, kernel) -> None:
+    """Name provider credentials the local kernel spawn scrubbed (#71788).
+
+    Remote execute_code has no modeled host env, so callers pass a kernel that
+    never stored ``child_env`` and this stays silent. The note is a result field
+    only — ``output`` is the cell's stdout.
+    """
+    try:
+        from terminal_backends.env_passthrough import credential_scrub_note
+        note = credential_scrub_note(
+            getattr(kernel, "scrub_parent", None), getattr(kernel, "child_env", None))
+    except Exception:
+        logger.debug("credential scrub note failed", exc_info=True)
+        note = ""
+    if note:
+        result["credential_scrub_note"] = note
+
+
 def _spawn(kernel: SessionKernel, *, child_python: str, child_cwd: str,
            sandbox_tools: frozenset, max_tool_calls: int, task_id: str = "") -> None:
     from tools.code_execution_env import _build_child_env
@@ -826,8 +844,11 @@ def _spawn(kernel: SessionKernel, *, child_python: str, child_cwd: str,
     for name, src in (("hermes_tools.py", generate_hermes_tools_module(list(sandbox_tools))),
                       ("hermes_kernel_runner.py", KERNEL_RUNNER_SOURCE)):
         Path(kernel.tmpdir, name).write_text(src, encoding="utf-8")
+    from agent.session_client_env import toolchain_environ
+    kernel.scrub_parent = toolchain_environ()
     child_env = _build_child_env(rpc_endpoint=rpc_endpoint, rpc_token=kernel.rpc_token,
                                  tmpdir=kernel.tmpdir, child_python=child_python)
+    kernel.child_env = child_env  # #71788: result names credentials this spawn scrubbed
     child_env["HERMES_KERNEL_SENTINEL"] = kernel.sentinel
     # Full clipped stdout spills to the kernel's tmpdir so the agent can read_file the middle.
     child_env["HERMES_KERNEL_SPILL_DIR"] = kernel.tmpdir
@@ -1241,6 +1262,7 @@ def _run_cell(kernel: SessionKernel, key: tuple, code: str, *, task_id: str, chi
                 state_reset=state_reset, lost_why=lost_why, exec_start=exec_start,
             )
             result.update(_cwd_fallback_fields(missing_cwd, payload.get("cwd"), child_cwd, staging_dir))
+            _attach_credential_scrub_note(result, kernel)  # local only; remote has no child env
             return json.dumps(result, ensure_ascii=False)
         except Exception as exc:  # pragma: no cover - defensive parity with per-call
             from tools.code_execution_tool import _error_result

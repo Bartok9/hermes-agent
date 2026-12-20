@@ -195,3 +195,64 @@ def clear_env_passthrough() -> None:
     Clears the process-wide set; a later ``skill_view`` re-registers its
     vars on demand, so recovery is a single skill load."""
     _get_allowed().clear()
+
+
+def list_scrubbed_provider_credentials(parent_env, child_env) -> list[str]:
+    """Provider-credential names present in *parent_env* and absent from *child_env*.
+
+    DX only (#71788): the scrub policy is unchanged. Empty parent values are
+    not "scrubbed". An unknown or empty child env reports nothing — callers must
+    not compare against ``{}`` and claim a remote host was scrubbed.
+    """
+    if not isinstance(parent_env, dict) or not isinstance(child_env, dict) or not child_env:
+        return []
+    try:
+        from terminal_backends.local_env_policy import (
+            _is_provider_env_blocklisted, _per_call_secret_env)
+    except Exception:
+        logger.debug("credential scrub note: blocklist import failed", exc_info=True)
+        return []
+    registered = _per_call_secret_env()
+    child_folded = {name.upper() for name in child_env if isinstance(name, str)}
+    seen: set[str] = set()
+    scrubbed: list[str] = []
+    for name, value in parent_env.items():
+        if not isinstance(name, str) or not name or value is None or value == "":
+            continue
+        if not _is_provider_env_blocklisted(name, registered):
+            continue
+        folded = name.upper()
+        if name in child_env or folded in child_folded or folded in seen:
+            continue
+        seen.add(folded)
+        scrubbed.append(name)
+    scrubbed.sort()
+    return scrubbed
+
+
+def format_scrubbed_provider_env_note(names: Iterable[str] | None) -> str:
+    """One-line tool-result note. Names only — never credential values."""
+    shown_names = [n for n in (names or []) if n]
+    if not shown_names:
+        return ""
+    shown = shown_names[:8]
+    extra = len(shown_names) - len(shown)
+    joined = ", ".join(shown)
+    if extra > 0:
+        joined = f"{joined} (+{extra} more)"
+    verb, pronoun = ("was", "It is") if len(shown_names) == 1 else ("were", "They are")
+    return (
+        f"note: {joined} {verb} removed from this sandbox by Hermes credential "
+        f"scrub (provider blocklist). {pronoun} not missing from the gateway "
+        f"process. See GHSA-rhgp-j443-p4rf / env_passthrough."
+    )
+
+
+def credential_scrub_note(parent_env, child_env) -> str:
+    """Format the #71788 note for one known child env. Empty when unknown."""
+    try:
+        return format_scrubbed_provider_env_note(
+            list_scrubbed_provider_credentials(parent_env, child_env))
+    except Exception:
+        logger.debug("credential scrub note failed", exc_info=True)
+        return ""

@@ -565,3 +565,127 @@ class TestTerminalIntegration:
         assert "OPENAI_API_KEY" not in child_env
         assert "ANTHROPIC_API_KEY" not in child_env
         assert child_env["PATH"] == "/usr/bin"
+
+
+class TestScrubbedProviderCredentialNotes:
+    """#71788: name provider credentials the sandbox scrub removed. DX only."""
+
+    def test_reports_blocklisted_name_absent_from_child(self):
+        from terminal_backends.env_passthrough import (
+            credential_scrub_note,
+            format_scrubbed_provider_env_note,
+            list_scrubbed_provider_credentials,
+        )
+
+        parent = {"DASHSCOPE_API_KEY": "secret-value", "PATH": "/usr/bin"}
+        child = {"PATH": "/usr/bin"}
+        names = list_scrubbed_provider_credentials(parent, child)
+        assert names == ["DASHSCOPE_API_KEY"]
+        note = format_scrubbed_provider_env_note(names)
+        assert note == credential_scrub_note(parent, child)
+        assert "DASHSCOPE_API_KEY" in note
+        assert "secret-value" not in note
+        assert "not missing from the gateway" in note
+        assert "was removed" in note
+
+    def test_empty_parent_value_and_present_child_are_silent(self):
+        from terminal_backends.env_passthrough import list_scrubbed_provider_credentials
+
+        assert "OPENAI_API_KEY" not in list_scrubbed_provider_credentials(
+            {"OPENAI_API_KEY": "", "PATH": "/usr/bin"},
+            {"PATH": "/usr/bin"},
+        )
+        assert list_scrubbed_provider_credentials(
+            {"OPENAI_API_KEY": "sk-x", "PATH": "/usr/bin"},
+            {"OPENAI_API_KEY": "sk-x", "PATH": "/usr/bin"},
+        ) == []
+        # Windows env blocks are case-insensitive; a folded child name is not a scrub.
+        assert list_scrubbed_provider_credentials(
+            {"OPENAI_API_KEY": "sk-x", "PATH": "/usr/bin"},
+            {"openai_api_key": "sk-x", "PATH": "/usr/bin"},
+        ) == []
+
+    def test_unknown_or_empty_child_does_not_false_claim(self):
+        from terminal_backends.env_passthrough import credential_scrub_note
+
+        parent = {"OPENAI_API_KEY": "sk-x", "PATH": "/usr/bin"}
+        assert credential_scrub_note(parent, None) == ""
+        assert credential_scrub_note(parent, {}) == ""
+        assert credential_scrub_note(None, {"PATH": "/usr/bin"}) == ""
+
+    def test_non_blocklisted_absence_is_not_a_scrub(self):
+        from terminal_backends.env_passthrough import list_scrubbed_provider_credentials
+        from terminal_backends.local_env_policy import _is_provider_env_blocklisted
+
+        assert not _is_provider_env_blocklisted("MY_WORKSHOP_LABEL")
+        assert list_scrubbed_provider_credentials(
+            {"MY_WORKSHOP_LABEL": "bench", "PATH": "/usr/bin"},
+            {"PATH": "/usr/bin"},
+        ) == []
+
+    def test_local_terminal_result_names_the_key_the_child_lost(self, monkeypatch, tmp_path):
+        """The note must come from the env LocalEnvironment actually spawned."""
+        import json
+        from terminal_backends.local import LocalEnvironment
+        from tools.terminal_tool_result import finalize_foreground_result
+
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-tes-key")
+        env = LocalEnvironment(cwd=str(tmp_path), timeout=30, persistent=False)
+        try:
+            raw = env.execute("printf hi", cwd=str(tmp_path))
+            payload = json.loads(finalize_foreground_result(
+                command="printf hi", result=raw, env=env, env_type="local",
+                effective_task_id="t-scrub", task_id="t-scrub", session_id="s",
+                session_key="k-scrub", workdir=str(tmp_path),
+                command_cwd=str(tmp_path), approval_note=None,
+            ))
+        finally:
+            env.cleanup()
+
+        assert raw["returncode"] == 0
+        assert "OPENAI_API_KEY" not in env._last_run_env
+        assert "hi" in payload["output"]
+        assert "credential scrub" not in payload["output"]
+        note = payload["credential_scrub_note"]
+        assert "OPENAI_API_KEY" in note
+        assert "sk-tes-key" not in note
+        assert "not missing from the gateway" in note
+
+    def test_remote_and_unspawned_local_omit_the_note(self):
+        import json
+        from types import SimpleNamespace
+        from tools.terminal_tool_result import finalize_foreground_result
+
+        common = dict(
+            command="printf hi", result={"output": "hi", "returncode": 0},
+            effective_task_id="t", task_id="t", session_id="s", session_key="k",
+            workdir=None, command_cwd=None, approval_note=None,
+        )
+        remote = json.loads(finalize_foreground_result(
+            env=SimpleNamespace(is_local=False), env_type="ssh", **common))
+        unspawned = json.loads(finalize_foreground_result(
+            env=SimpleNamespace(is_local=True), env_type="local", **common))
+        assert "credential_scrub_note" not in remote
+        assert "credential_scrub_note" not in unspawned
+        assert remote["output"] == "hi"
+        assert unspawned["output"] == "hi"
+
+    def test_kernel_note_uses_the_spawn_snapshot_not_stdout(self):
+        from types import SimpleNamespace
+        from tools.code_execution_env import _scrub_child_env
+        from tools.code_kernel import _attach_credential_scrub_note
+
+        parent = {"OPENAI_API_KEY": "sk-tes-key", "PATH": "/usr/bin"}
+        child = _scrub_child_env(parent, is_windows=False)
+        assert "OPENAI_API_KEY" not in child
+        result = {"output": "cell ok", "status": "success"}
+        _attach_credential_scrub_note(
+            result, SimpleNamespace(scrub_parent=parent, child_env=child))
+        assert "OPENAI_API_KEY" in result["credential_scrub_note"]
+        assert "sk-tes-key" not in result["credential_scrub_note"]
+        assert result["output"] == "cell ok"
+
+        silent = {"output": "remote"}
+        _attach_credential_scrub_note(silent, SimpleNamespace())
+        assert "credential_scrub_note" not in silent

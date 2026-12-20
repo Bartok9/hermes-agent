@@ -1633,6 +1633,9 @@ class LocalEnvironment(BaseEnvironment):
                   stdin_data: str | None = None) -> subprocess.Popen:
         bash = _find_bash()
         run_env = _make_run_env(self.env)
+        # #71788: foreground results name provider credentials this scrub removed.
+        # Only a real child env is stored — remote backends never set this.
+        self._last_run_env = run_env
         handoff = getattr(self, "_secret_handoff", None)  # absent on bare test doubles (__new__)
         session_id = getattr(self, "_session_id", "")
         token = _secret_fd_token(session_id)
