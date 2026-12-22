@@ -8,7 +8,7 @@ the login's session id in ``dashboard_auth/basic-revoked-sessions.json`` under t
 which every renewal of that login carries, so a copied token of it stops working too. Passwords use stdlib scrypt and login always hashes
 even for an unknown username (no username-enumeration timing oracle). Config: ``dashboard.
 basic_auth.{username,password_hash|password,secret,session_ttl_seconds}`` or the
-``HERMES_DASHBOARD_BASIC_AUTH_*`` env vars (env wins when non-empty; see ``_settings``).
+``HERMES_DASHBOARD_BASIC_AUTH_*`` env vars (short aliases ``HERMES_DASHBOARD_USER`` / ``PASSWORD`` / ``PASSWORD_HASH`` / ``SECRET`` / ``TTL_SECONDS`` also accepted; long names win if both set; env wins when non-empty; see ``_settings``).
 """
 
 from __future__ import annotations
@@ -29,7 +29,7 @@ from hermes_cli.dashboard_auth import DashboardAuthProvider, InvalidCredentialsE
 from hermes_constants import get_hermes_home, hermes_home_key
 from plugins.dashboard_auth._shared import (
     NonInteractiveMixin, SkipRegistration, load_config_section, process_fallback_secret, process_unsaved_revocations,
-    register_provider, resolve_env_or_cfg)
+    register_provider)
 from utils import atomic_json_write, read_json_or_empty
 
 logger = logging.getLogger(__name__)
@@ -292,6 +292,50 @@ def _load_config_basic_auth_section() -> dict:
     return load_config_section(logger, _TAG, "dashboard", "basic_auth")
 
 
+# Canonical env names (long) plus short operator-friendly aliases.
+# Precedence: first non-empty wins; long names are listed first so they
+# beat short aliases when both are set.
+_ENV_ALIASES: dict[str, tuple[str, ...]] = {
+    "username": (
+        "HERMES_DASHBOARD_BASIC_AUTH_USERNAME",
+        "HERMES_DASHBOARD_USER",
+    ),
+    "password": (
+        "HERMES_DASHBOARD_BASIC_AUTH_PASSWORD",
+        "HERMES_DASHBOARD_PASSWORD",
+    ),
+    "password_hash": (
+        "HERMES_DASHBOARD_BASIC_AUTH_PASSWORD_HASH",
+        "HERMES_DASHBOARD_PASSWORD_HASH",
+    ),
+    "secret": (
+        "HERMES_DASHBOARD_BASIC_AUTH_SECRET",
+        "HERMES_DASHBOARD_SECRET",
+    ),
+    "session_ttl_seconds": (
+        "HERMES_DASHBOARD_BASIC_AUTH_TTL_SECONDS",
+        "HERMES_DASHBOARD_TTL_SECONDS",
+    ),
+}
+
+
+def _env_first(*names: str) -> str:
+    """Return the first non-empty stripped env value among *names*."""
+    for name in names:
+        val = os.environ.get(name, "").strip()
+        if val:
+            return val
+    return ""
+
+
+def _resolve(env_names: tuple[str, ...], cfg_section: dict, cfg_key: str) -> str:
+    """Env-wins-over-config; empty env treated as unset. Long alias first."""
+    env = _env_first(*env_names)
+    if env:
+        return env
+    return str(cfg_section.get(cfg_key, "") or "").strip()
+
+
 # Shell syntax that was written to .env/config without being run, e.g. a
 # ``$(openssl rand -base64 32)`` line inside a quoted heredoc, or the command (or a doc
 # placeholder naming it) pasted in place of its output. Base64 and hex never contain
@@ -308,13 +352,13 @@ def _resolve_secret(cfg_section: dict) -> bytes:
     a random per-process secret (sessions then don't survive a restart or span multiple
     workers — logged at INFO). A value holding unexpanded shell text is never used as the
     key: it is logged as an error and replaced by a random per-process secret."""
-    raw = resolve_env_or_cfg("HERMES_DASHBOARD_BASIC_AUTH_SECRET", cfg_section.get("secret"))
+    raw = _resolve(_ENV_ALIASES["secret"], cfg_section, "secret")
     if not raw:
         logger.info(
             "dashboard-auth-basic: no 'secret' configured; generating a random "
             "per-process signing key. Sessions will not survive a restart or span "
             "multiple workers. Set dashboard.basic_auth.secret (or "
-            "HERMES_DASHBOARD_BASIC_AUTH_SECRET) for stable sessions.")
+            "HERMES_DASHBOARD_BASIC_AUTH_SECRET / HERMES_DASHBOARD_SECRET) for stable sessions.")
         return process_fallback_secret(hermes_home_key())
     if any(marker in raw for marker in _UNEXPANDED_SHELL_MARKERS):
         logger.error(
@@ -346,17 +390,14 @@ def _settings() -> dict:
     """Resolve BasicAuthProvider kwargs from env/config; raises ``SkipRegistration``."""
     section = _load_config_basic_auth_section()
 
-    def setting(env_name: str, cfg_key: str) -> str:
-        return resolve_env_or_cfg(env_name, section.get(cfg_key, ""))
-
-    username = setting("HERMES_DASHBOARD_BASIC_AUTH_USERNAME", "username")
-    password_hash = setting("HERMES_DASHBOARD_BASIC_AUTH_PASSWORD_HASH", "password_hash")
-    plaintext = setting("HERMES_DASHBOARD_BASIC_AUTH_PASSWORD", "password")
-    ttl_raw = setting("HERMES_DASHBOARD_BASIC_AUTH_TTL_SECONDS", "session_ttl_seconds")
+    username = _resolve(_ENV_ALIASES["username"], section, "username")
+    password_hash = _resolve(_ENV_ALIASES["password_hash"], section, "password_hash")
+    plaintext = _resolve(_ENV_ALIASES["password"], section, "password")
+    ttl_raw = _resolve(_ENV_ALIASES["session_ttl_seconds"], section, "session_ttl_seconds")
     if not username:
         raise SkipRegistration(
             "dashboard.basic_auth.username is not set (and HERMES_DASHBOARD_BASIC_AUTH_USERNAME "
-            "is empty). Run `hermes webapp password` (or set dashboard.basic_auth.username and "
+            "/ HERMES_DASHBOARD_USER are empty). Run `hermes webapp password` (or set dashboard.basic_auth.username and "
             "password_hash in config.yaml) to enable username/password sign-in, or configure an "
             "OAuth provider.")
     if not password_hash and not plaintext:
@@ -368,7 +409,7 @@ def _settings() -> dict:
     # Precedence: env password (hashed in-memory) overrides any config password_hash so
     # operators can rotate without editing config; a config password_hash wins over a
     # config-only plaintext password (preferred at-rest form).
-    plaintext_from_env = os.environ.get("HERMES_DASHBOARD_BASIC_AUTH_PASSWORD", "").strip()
+    plaintext_from_env = _env_first(*_ENV_ALIASES["password"])
     # The in-memory hash of a plaintext password is salted afresh each start; the plaintext is
     # the stable form that binds sessions to the credential (see BasicAuthProvider.__init__).
     credential_id = plaintext_from_env or (plaintext if not password_hash else "")
@@ -383,7 +424,7 @@ def _settings() -> dict:
             "and remove the plaintext password from config.")
     if not validate_password_hash(password_hash):
         source = ("HERMES_DASHBOARD_BASIC_AUTH_PASSWORD_HASH"
-                  if os.environ.get("HERMES_DASHBOARD_BASIC_AUTH_PASSWORD_HASH", "").strip()
+                  if _env_first(*_ENV_ALIASES["password_hash"])
                   else "dashboard.basic_auth.password_hash")
         raise SkipRegistration(
             f"{source} is malformed, so no password could sign in; expected "
