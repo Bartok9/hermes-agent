@@ -261,6 +261,10 @@ class WebhookAdapter(BasePlatformAdapter):
     interactive_resume: bool = False
     # ``/p/<profile>/webhooks/<route>`` on the shared listener (``_resolve_request_profile``).
     serves_profile_prefix: bool = True
+    # One inbound → one response. After the turn, finalize_webhook ends the
+    # delivery session, so a later background completion cannot re-enter
+    # (#69145 / #66617). Force sync delegation like APIServerAdapter.
+    supports_async_delivery: bool = False
 
     def __init__(self, config: PlatformConfig):
         from hermes_constants import get_routing_process_hermes_home
