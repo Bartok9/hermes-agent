@@ -936,6 +936,7 @@ def scope_block_reason(name: str) -> str:
 
 
 def resolve_underlying_call(args: dict[str, Any], session_tool_names: Optional[Iterable[str]] = None,
+                            *, allowed_names: Optional[Iterable[str]] = None,
                             ) -> tuple[Optional[str], dict[str, Any], Optional[str]]:
     """Parse a ``tool_call`` invocation into (underlying_name, args, error_msg).
 
@@ -943,6 +944,10 @@ def resolve_underlying_call(args: dict[str, Any], session_tool_names: Optional[I
     * the dispatcher in ``tools.calls.handle_function_call``,
     * the display layer (so the activity feed shows the underlying tool),
     * the trajectory recorder.
+
+    ``allowed_names`` admits names this session was granted that are not in the
+    registry (memory-provider / context-engine tools, #34520). It does not widen
+    the registry gate: a registered name still has to be deferrable.
 
     A connector-only batch resolves
     to ``(CONNECTOR_BATCH_SENTINEL, {"calls": [...]}, None)``: the batch is
@@ -971,6 +976,8 @@ def resolve_underlying_call(args: dict[str, Any], session_tool_names: Optional[I
     if unavailable:
         return None, {}, unavailable
     if not is_deferrable_tool_name(name, load_config_readonly().effective_defer_tools):
+        if allowed_names is not None and name in set(allowed_names) and _registry_entry(name) is None:
+            return name, raw_args, None
         return None, {}, not_deferrable_error(name, session_tool_names)
     return name, raw_args, None
 
